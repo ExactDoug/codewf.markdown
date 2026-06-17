@@ -5,9 +5,11 @@
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <IncludeSymbols>true</IncludeSymbols>
     <EmbedUntrackedSources>true</EmbedUntrackedSources>
-    <Version>12.0.4.3</Version>
-    <Authors>沙漠尽头的狼</Authors>
-    <RepositoryUrl>https://github.com/dotnet9/CodeWF.Markdown</RepositoryUrl>
+    <!-- Security fork build. The suffix marks this as our hardened build of upstream 12.0.4.3
+         so it is unmistakable in restores and can never be confused with a nuget.org release. -->
+    <Version>12.0.4.3-exactsec.1</Version>
+    <Authors>沙漠尽头的狼; ExactDoug (security fork)</Authors>
+    <RepositoryUrl>https://github.com/ExactDoug/codewf.markdown</RepositoryUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/dotnet9/CodeWF.Markdown</PackageProjectUrl>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>

@@ -1,4 +1,5 @@
 using System.Text;
+using CodeWF.Markdown.Helpers;
 
 namespace CodeWF.Markdown;
 
@@ -42,12 +43,11 @@ public static class MarkdownImageSourceLoader
 
 			if (uri.IsFile)
 			{
-				return LoadLocalFile(uri.LocalPath, uri.LocalPath);
+				return LoadLocalFile(ResolveContainedLocalPath(uri.LocalPath, imageBasePath), uri.LocalPath);
 			}
 		}
 
-		var localPath = ResolveLocalPath(normalizedSource, imageBasePath);
-		return LoadLocalFile(localPath.Path, localPath.DisplayPath);
+		return LoadLocalFile(ResolveContainedLocalPath(normalizedSource, imageBasePath), normalizedSource);
 	}
 
 	public static async Task<MarkdownImageSource> LoadAsync(
@@ -82,12 +82,11 @@ public static class MarkdownImageSourceLoader
 
 			if (uri.IsFile)
 			{
-				return await LoadLocalFileAsync(uri.LocalPath, uri.LocalPath, cancellationToken);
+				return await LoadLocalFileAsync(ResolveContainedLocalPath(uri.LocalPath, imageBasePath), uri.LocalPath, cancellationToken);
 			}
 		}
 
-		var localPath = ResolveLocalPath(normalizedSource, imageBasePath);
-		return await LoadLocalFileAsync(localPath.Path, localPath.DisplayPath, cancellationToken);
+		return await LoadLocalFileAsync(ResolveContainedLocalPath(normalizedSource, imageBasePath), normalizedSource, cancellationToken);
 	}
 
 	internal static string CreateCacheKey(string source, string? imageBasePath)
@@ -105,7 +104,14 @@ public static class MarkdownImageSourceLoader
 
 	private static HttpClient CreateHttpClient()
 	{
-		var client = new HttpClient
+		// Do not auto-follow redirects: a redirect can bounce an allowed public host to a
+		// blocked private/loopback target, bypassing the SSRF host check (which runs on the
+		// original URL only). A 3xx now surfaces via EnsureSuccessStatusCode instead.
+		var handler = new HttpClientHandler
+		{
+			AllowAutoRedirect = false
+		};
+		var client = new HttpClient(handler)
 		{
 			Timeout = TimeSpan.FromSeconds(30)
 		};
@@ -123,28 +129,20 @@ public static class MarkdownImageSourceLoader
 		return source.Trim();
 	}
 
-	private static MarkdownLocalImagePath ResolveLocalPath(string source, string? imageBasePath)
+	private static string ResolveContainedLocalPath(string source, string? imageBasePath)
 	{
-		foreach (var candidate in EnumerateLocalPathCandidates(source))
-		{
-			if (Path.IsPathRooted(candidate))
-			{
-				return new MarkdownLocalImagePath(Path.GetFullPath(candidate), candidate);
-			}
-		}
-
+		// Local image reads must stay inside the document's directory. This rejects path
+		// traversal (../), absolute-path escapes, file:// outside the base, UNC shares, and
+		// non-image files — closing the arbitrary-file-read / exfiltration vector.
 		var baseDirectory = ResolveImageBaseDirectory(imageBasePath) ?? AppContext.BaseDirectory;
-		foreach (var candidate in EnumerateLocalPathCandidates(source))
+		if (ImagePathGuard.TryResolveContained(EnumerateLocalPathCandidates(source), baseDirectory, out var resolved))
 		{
-			var path = Path.GetFullPath(Path.Combine(baseDirectory, candidate));
-			if (File.Exists(path))
-			{
-				return new MarkdownLocalImagePath(path, path);
-			}
+			return resolved;
 		}
 
-		var fallback = Path.GetFullPath(Path.Combine(baseDirectory, source.Replace('/', Path.DirectorySeparatorChar)));
-		return new MarkdownLocalImagePath(fallback, fallback);
+		throw new FileNotFoundException(
+			"Markdown image is outside the allowed directory or is not a permitted image file.",
+			source);
 	}
 
 	private static IEnumerable<string> EnumerateLocalPathCandidates(string source)
@@ -240,6 +238,7 @@ public static class MarkdownImageSourceLoader
 
 	private static byte[] ReadRemoteBytes(Uri uri, long maxRemoteImageBytes)
 	{
+		ImagePathGuard.EnsureRemoteHostAllowed(uri);
 		using var request = new HttpRequestMessage(HttpMethod.Get, uri);
 		using var response = HttpClient.Send(request, HttpCompletionOption.ResponseHeadersRead);
 		response.EnsureSuccessStatusCode();
@@ -249,6 +248,7 @@ public static class MarkdownImageSourceLoader
 
 	private static async Task<byte[]> ReadRemoteBytesAsync(Uri uri, long maxRemoteImageBytes, CancellationToken cancellationToken)
 	{
+		ImagePathGuard.EnsureRemoteHostAllowed(uri);
 		using var request = new HttpRequestMessage(HttpMethod.Get, uri);
 		using var response = await HttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
 		response.EnsureSuccessStatusCode();
@@ -438,6 +438,4 @@ public static class MarkdownImageSourceLoader
 			_ => ".png"
 		};
 	}
-
-	private sealed record MarkdownLocalImagePath(string Path, string DisplayPath);
 }

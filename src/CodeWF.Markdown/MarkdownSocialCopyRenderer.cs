@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 
+using CodeWF.Markdown.Helpers;
+
 using Markdig;
 using Markdig.Extensions.Tables;
 using Markdig.Extensions.TaskLists;
@@ -574,53 +576,40 @@ public static class MarkdownSocialCopyRenderer
 			return false;
 		}
 
-		if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
-		{
-			if (!uri.IsFile)
-			{
-				return false;
-			}
-
-			path = uri.LocalPath;
-			return File.Exists(path);
-		}
-
-		foreach (var candidate in EnumerateLocalImagePathCandidates(url))
-		{
-			if (Path.IsPathRooted(candidate))
-			{
-				path = candidate;
-				if (File.Exists(path))
-				{
-					return true;
-				}
-			}
-		}
-
 		var baseDirectory = ResolveImageBaseDirectory(documentPath);
 		if (string.IsNullOrWhiteSpace(baseDirectory))
 		{
 			return false;
 		}
 
-		foreach (var candidate in EnumerateLocalImagePathCandidates(url))
+		IEnumerable<string> candidates;
+		if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
 		{
-			path = Path.GetFullPath(Path.Combine(baseDirectory, candidate));
-			if (File.Exists(path))
+			// Only embed local file:// images; remote URLs stay as links (no SSRF / no embed).
+			if (!uri.IsFile)
 			{
-				return true;
+				return false;
 			}
+
+			candidates = EnumerateLocalImagePathCandidates(uri.LocalPath);
+		}
+		else
+		{
+			candidates = EnumerateLocalImagePathCandidates(url);
 		}
 
-		path = string.Empty;
-		return false;
+		// Containment + image-extension guard prevents traversal, absolute-path, file:// and
+		// UNC reads from exfiltrating arbitrary local files into the copied clipboard HTML.
+		return ImagePathGuard.TryResolveContained(candidates, baseDirectory, out path);
 	}
 
 	private static string? ResolveImageBaseDirectory(string? documentPath)
 	{
+		// Deny (rather than fall back to the current working directory) when no document
+		// directory is known — an unsaved document must not embed arbitrary local files.
 		if (string.IsNullOrWhiteSpace(documentPath))
 		{
-			return Directory.GetCurrentDirectory();
+			return null;
 		}
 
 		if (Directory.Exists(documentPath))
@@ -629,9 +618,7 @@ public static class MarkdownSocialCopyRenderer
 		}
 
 		var directory = Path.GetDirectoryName(documentPath);
-		return string.IsNullOrWhiteSpace(directory)
-			? Directory.GetCurrentDirectory()
-			: directory;
+		return string.IsNullOrWhiteSpace(directory) ? null : directory;
 	}
 
 	private static IEnumerable<string> EnumerateLocalImagePathCandidates(string url)

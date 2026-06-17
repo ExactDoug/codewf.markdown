@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
+using System.Xml;
 using System.Xml.Linq;
 
 using SkiaSharp;
@@ -57,28 +58,75 @@ public static class MarkdownSvgRasterizer
 
 	private static byte[] PrepareForSkia(byte[] svgBytes)
 	{
+		XDocument document;
 		try
 		{
-			var svgText = Encoding.UTF8.GetString(svgBytes);
-			var document = XDocument.Parse(svgText, LoadOptions.PreserveWhitespace);
-			var changed = false;
+			using var stream = new MemoryStream(svgBytes);
+			// Parse with DTD processing and external resolution disabled, defeating XXE and
+			// external-entity expansion regardless of any DOCTYPE the SVG declares.
+			using var reader = XmlReader.Create(stream, new XmlReaderSettings
+			{
+				DtdProcessing = DtdProcessing.Ignore,
+				XmlResolver = null
+			});
+			document = XDocument.Load(reader, LoadOptions.PreserveWhitespace);
+		}
+		catch (Exception ex) when (ex is XmlException or InvalidOperationException or IOException or ArgumentException)
+		{
+			// Fail closed: never hand un-sanitized bytes (which could carry a DTD/XXE payload
+			// or external resource references) straight to the SVG renderer.
+			throw new InvalidDataException("SVG could not be parsed safely.", ex);
+		}
 
-			foreach (var attribute in document.Descendants()
-						 .SelectMany(element => element.Attributes())
-						 .Where(attribute => string.Equals(attribute.Name.LocalName, "filter", StringComparison.OrdinalIgnoreCase))
-						 .ToArray())
+		SanitizeSvg(document);
+		return Encoding.UTF8.GetBytes(document.ToString(SaveOptions.DisableFormatting));
+	}
+
+	private static void SanitizeSvg(XDocument document)
+	{
+		// Drop elements that can embed scripts or foreign (HTML) content.
+		foreach (var element in document.Descendants()
+					 .Where(element =>
+						 string.Equals(element.Name.LocalName, "script", StringComparison.OrdinalIgnoreCase)
+						 || string.Equals(element.Name.LocalName, "foreignObject", StringComparison.OrdinalIgnoreCase))
+					 .ToArray())
+		{
+			element.Remove();
+		}
+
+		foreach (var attribute in document.Descendants()
+					 .SelectMany(element => element.Attributes())
+					 .ToArray())
+		{
+			var localName = attribute.Name.LocalName;
+
+			// Preserve existing behavior: strip filter attributes.
+			if (string.Equals(localName, "filter", StringComparison.OrdinalIgnoreCase))
 			{
 				attribute.Remove();
-				changed = true;
+				continue;
 			}
 
-			return changed
-				? Encoding.UTF8.GetBytes(document.ToString(SaveOptions.DisableFormatting))
-				: svgBytes;
+			// Block external resource references (SSRF / local-file read via the SVG renderer):
+			// both plain href and xlink:href. Permit only same-document fragments (#id) and
+			// inline data: URIs.
+			if (string.Equals(localName, "href", StringComparison.OrdinalIgnoreCase)
+				&& !IsSafeSvgReference(attribute.Value))
+			{
+				attribute.Remove();
+			}
 		}
-		catch
+	}
+
+	private static bool IsSafeSvgReference(string? value)
+	{
+		if (string.IsNullOrWhiteSpace(value))
 		{
-			return svgBytes;
+			return true;
 		}
+
+		var trimmed = value.TrimStart();
+		return trimmed.StartsWith("#", StringComparison.Ordinal)
+			   || trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase);
 	}
 }
